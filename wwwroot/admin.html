@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>لوحة SocialBot</title>
+<style>
+body{font-family:system-ui;margin:0 auto;max-width:900px;padding:12px;background:#f6f7f9}
+input,select,textarea,button{font:inherit;padding:8px;margin:4px 0;box-sizing:border-box}
+input,select,textarea{width:100%}input[type=checkbox]{width:auto}
+button{cursor:pointer;margin-inline-end:6px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;margin:10px 0}
+.m{white-space:pre-wrap;background:#eee;padding:8px;border-radius:8px;margin:6px 0}
+.Bot{background:#e3efff}.Agent{background:#ddf5dd}.h{background:#fff1d6}
+</style>
+</head>
+<body>
+<nav id="nav"></nav><div id="view"></div>
+<script>
+const $ = id => document.getElementById(id);
+let data;
+async function api(path, body) {
+  const r = await fetch('/api/panel' + path, body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Panel': '1' }, body: JSON.stringify(body) });
+  if (r.status === 401) { login(); throw new Error('سجّل الدخول'); }
+  if (!r.ok) throw new Error(await r.text() || r.status);
+  const t = await r.text(); return t && JSON.parse(t);
+}
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e;
+}
+const btn = (text, fn) => el('button', { textContent: text, onclick: async () => {
+  try { await fn(); } catch (e) { alert(e.message); } } });
+
+// form من وصف الحقول: [اسم, عنوان, نوع, اختيارات]
+function form(fields, value, save, ...extra) {
+  const inputs = {}, box = el('div', { className: 'card' });
+  for (const [name, label, type = 'text', options] of fields) {
+    let i;
+    if (type === 'select') i = el('select', {}, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
+    else if (type === 'area') i = el('textarea', { rows: 4 });
+    else i = el('input', { type });
+    if (type === 'checkbox') i.checked = value[name] ?? name === 'active'; else i.value = value[name] ?? '';
+    inputs[name] = i; box.append(el('label', {}, label + ' ', i), el('br'));
+  }
+  box.append(btn('حفظ', async () => {
+    const out = {};
+    for (const [n, i] of Object.entries(inputs)) out[n] = i.type === 'checkbox' ? i.checked : i.value;
+    await save(out); alert('تم');
+  }), ...extra);
+  return box;
+}
+function login() {
+  $('nav').replaceChildren();
+  $('view').replaceChildren(form([['username', 'المستخدم'], ['password', 'كلمة السر', 'password']], {},
+    async v => { await api('/login', v); await show('chats'); }));
+}
+async function show(tab) {
+  data = await api('/data');
+  const tabs = [['chats', 'المحادثات'], ['pages', 'الصفحات']];
+  if (data.isAdmin) tabs.push(['users', 'المستخدمين'], ['providers', 'الـ AI']);
+  $('nav').replaceChildren(...tabs.map(([k, t]) => btn(t, () => show(k))),
+    btn('خروج', async () => { await api('/logout', {}); login(); }));
+  $('view').replaceChildren();
+  await views[tab]();
+}
+const add = (...x) => $('view').append(...x);
+const views = {
+  async chats() {
+    for (const c of await api('/chats')) add(el('div', { className: 'card' + (c.needsHuman ? ' h' : '') },
+      `${c.page} - ${c.channel} - ${c.targetId} `, btn('فتح', () => openChat(c.id))));
+  },
+  pages() {
+    const users = [['', 'بدون'], ...(data.users || []).map(u => [u.id, u.username])];
+    const ais = [['', 'بدون (تحويل لموظف)'], ...(data.providers || []).map(p => [p.id, p.name])];
+    for (const p of data.isAdmin ? [...data.pages, {}] : data.pages) {
+      const extra = [];
+      if (p.id && !p.isWhatsApp) {
+        const post = el('textarea', { rows: 2, placeholder: 'منشور جديد' });
+        extra.push(post, btn('نشر الآن', async () => {
+          if (!confirm('نشر على الصفحة؟')) return;
+          await api(`/pages/${p.id}/publish`, { value: post.value }); post.value = ''; }));
+        if (data.isAdmin) extra.push(btn('اشتراك Webhook', async () => { await api(`/pages/${p.id}/subscribe`, {}); alert('تم الاشتراك'); }));
+      }
+      add(el('h3', { textContent: p.name || 'إضافة صفحة' }));
+      add(data.isAdmin
+        ? form([['id', 'Page ID أو PhoneNumberId'], ['name', 'الاسم'],
+            ['token', p.hasToken ? 'Token (سيبه فاضى لو مش هتغيره)' : 'Token', 'password'],
+            ['prompt', 'Prompt', 'area'], ['ownerId', 'صاحب الصفحة', 'select', users],
+            ['providerId', 'الـ AI', 'select', ais], ['isWhatsApp', 'رقم واتساب', 'checkbox'], ['active', 'البوت شغال', 'checkbox']],
+          p, async v => {
+            v.ownerId = +v.ownerId || null; v.providerId = +v.providerId || null;
+            await api('/pages', v); await show('pages'); }, ...extra)
+        : form([['prompt', 'Prompt', 'area']], p, v => api(`/pages/${p.id}/prompt`, { value: v.prompt }), ...extra));
+    }
+  },
+  users() {
+    for (const u of [...data.users, {}]) add(form([['username', 'المستخدم'], ['password', 'كلمة سر جديدة', 'password'],
+      ['isAdmin', 'أدمن', 'checkbox'], ['active', 'مفعّل', 'checkbox']], u,
+      async v => { await api('/users', { ...v, id: u.id || 0 }); await show('users'); }));
+  },
+  providers() {
+    for (const p of [...data.providers, {}]) add(form([['name', 'الاسم'], ['model', 'الموديل (Claude)'],
+      ['apiKey', p.hasKey ? 'API Key (سيبه فاضى لو مش هتغيره)' : 'API Key', 'password']], p,
+      async v => { await api('/providers', { ...v, id: p.id || 0 }); await show('providers'); }));
+  }
+};
+async function openChat(id) {
+  const msgs = await api('/chats/' + id);
+  const text = el('textarea', { rows: 3, value: $('reply')?.dataset.chat == id ? $('reply').value : '', id: 'reply' });
+  text.dataset.chat = id;
+  $('view').replaceChildren(...msgs.map(m => el('div', { className: 'm ' + m.sender, textContent: m.text })), text,
+    btn('إرسال', async () => { await api(`/chats/${id}/reply`, { value: text.value }); text.value = ''; await openChat(id); }),
+    btn('رجّع للبوت', async () => { await api(`/chats/${id}/bot`, {}); await show('chats'); }),
+    btn('تحديث', () => openChat(id)));
+}
+show('chats').catch(() => {});
+</script>
+</body>
+</html>
