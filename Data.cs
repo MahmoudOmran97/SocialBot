@@ -4,8 +4,18 @@ namespace SocialBot;
 
 public enum Sender { Customer, Bot, Agent }
 
+[Flags]
+public enum Perm { None = 0, Chats = 1, Prompts = 2, Publish = 4, Pages = 8, Ai = 16 }
+
+public class UserPage
+{
+    public int UserId { get; set; }
+    public string PageId { get; set; } = "";
+}
+
 public class User
 {
+    public Perm Permissions { get; set; }
     public int Id { get; set; }
     public string Username { get; set; } = "";
     public string PasswordHash { get; set; } = "";
@@ -67,10 +77,13 @@ public class BotDb(DbContextOptions<BotDb> options) : DbContext(options)
     public DbSet<Provider> Providers => Set<Provider>();
     public DbSet<BotPage> Pages => Set<BotPage>();
 
+    public DbSet<UserPage> UserPages => Set<UserPage>();
+
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<User>(e => { e.Property(x => x.Username).HasMaxLength(100); e.HasIndex(x => x.Username).IsUnique(); });
         b.Entity<BotPage>(e => e.Property(x => x.Id).HasMaxLength(100));
+        b.Entity<UserPage>(e => { e.HasKey(x => new { x.UserId, x.PageId }); e.Property(x => x.PageId).HasMaxLength(100); });
         b.Entity<Conversation>(e =>
         {
             e.Property(x => x.AccountId).HasMaxLength(100);

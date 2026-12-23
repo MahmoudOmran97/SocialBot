@@ -7,9 +7,9 @@ using Microsoft.EntityFrameworkCore;
 namespace SocialBot;
 
 public record Login(string Username, string Password);
-public record UserInput(int Id, string Username, string? Password, bool IsAdmin, bool Active);
+public record UserInput(int Id, string Username, string? Password, bool IsAdmin, bool Active, Perm Permissions, string[]? PageIds);
 public record ProviderInput(int Id, AiType Type, string Name, string? ApiKey, string Model);
-public record PageInput(string Id, string Name, string? Token, string Prompt, bool IsWhatsApp, bool Active, int? OwnerId, int? ProviderId);
+public record PageInput(string Id, string Name, string? Token, string Prompt, bool IsWhatsApp, bool Active, int? ProviderId, bool IsNew);
 public record Text(string Value);
 public record Post(string Value, DateTimeOffset? ScheduleAt);
 
@@ -23,7 +23,7 @@ public static class AgentEndpoints
     {
         if (IsAdmin(u)) return db.Pages;
         var id = UserId(u);
-        return db.Pages.Where(p => p.OwnerId == id);
+        return db.Pages.Where(p => db.UserPages.Any(x => x.UserId == id && x.PageId == p.Id));
     }
 
     private static async Task<(Conversation? chat, BotPage? page)> Chat(BotDb db, ClaimsPrincipal u, int id)
@@ -33,6 +33,17 @@ public static class AgentEndpoints
         var page = await Mine(db, u).FirstOrDefaultAsync(p => p.Id == chat.AccountId);
         return page is null ? (null, null) : (chat, page);
     }
+
+    // فحص الصلاحية من القاعدة، فأى تعديل يتطبق فوراً
+    private static RouteHandlerBuilder Need(this RouteHandlerBuilder route, Perm perm) =>
+        route.AddEndpointFilter(async (ctx, next) =>
+        {
+            var db = ctx.HttpContext.RequestServices.GetRequiredService<BotDb>();
+            var id = UserId(ctx.HttpContext.User);
+            var user = await db.Users.FirstOrDefaultAsync(x => x.Id == id);
+            return user is not null && (user.IsAdmin || user.Permissions.HasFlag(perm))
+                ? await next(ctx) : Results.StatusCode(403);
+        });
 
     public static void MapAgentEndpoints(this WebApplication app)
     {
@@ -62,14 +73,21 @@ public static class AgentEndpoints
 
         api.MapGet("/data", async (BotDb db, ClaimsPrincipal u) =>
         {
-            var admins = IsAdmin(u);
+            var id = UserId(u);
+            var me = await db.Users.FirstOrDefaultAsync(x => x.Id == id);
+            var all = IsAdmin(u);
+            var links = all ? await db.UserPages.ToListAsync() : [];
             return Results.Ok(new
             {
-                IsAdmin = admins,
+                Me = new { me!.Id, me.Username, me.IsAdmin, Permissions = (int)(all ? (Perm)31 : me.Permissions) },
                 Pages = (await Mine(db, u).ToListAsync()).Select(p => new
-                    { p.Id, p.Name, p.Prompt, p.IsWhatsApp, p.Active, p.OwnerId, p.ProviderId, HasToken = p.Token != "" }),
-                Users = admins ? (await db.Users.ToListAsync()).Select(x => new { x.Id, x.Username, x.IsAdmin, x.Active }) : null,
-                Providers = admins ? (await db.Providers.ToListAsync()).Select(x => new { x.Id, x.Type, x.Name, x.Model, HasKey = x.ApiKey != "" }) : null
+                    { p.Id, p.Name, p.Prompt, p.IsWhatsApp, p.Active, p.ProviderId, HasToken = p.Token != "" }),
+                Users = (all ? await db.Users.ToListAsync() : []).Select(x => new
+                {
+                    x.Id, x.Username, x.IsAdmin, x.Active, Permissions = (int)x.Permissions,
+                    PageIds = links.Where(l => l.UserId == x.Id).Select(l => l.PageId)
+                }),
+                Providers = (await db.Providers.ToListAsync()).Select(x => new { x.Id, x.Type, x.Name, x.Model, HasKey = x.ApiKey != "" })
             });
         });
 
@@ -85,12 +103,38 @@ public static class AgentEndpoints
                 return Results.BadRequest("كلمة السر 8 حروف على الأقل");
             user.Username = name; user.IsAdmin = i.IsAdmin; user.Active = i.Active;
             if (!string.IsNullOrEmpty(i.Password)) user.PasswordHash = new PasswordHasher<User>().HashPassword(user, i.Password);
+            user.Permissions = i.Permissions;
             if (i.Id == 0) db.Users.Add(user);
+            await db.SaveChangesAsync();
+            db.UserPages.RemoveRange(await db.UserPages.Where(x => x.UserId == user.Id).ToListAsync());
+            foreach (var pageId in (i.PageIds ?? []).Distinct())
+                db.UserPages.Add(new UserPage { UserId = user.Id, PageId = pageId });
             await db.SaveChangesAsync();
             return Results.Ok();
         });
 
-        admin.MapPost("/providers", async (ProviderInput i, BotDb db) =>
+        admin.MapPost("/users/{id:int}/delete", async (int id, BotDb db, ClaimsPrincipal me) =>
+        {
+            if (id == UserId(me)) return Results.BadRequest("مينفعش تمسح حسابك");
+            var user = await db.Users.FirstOrDefaultAsync(x => x.Id == id);
+            if (user is null) return Results.NotFound();
+            db.UserPages.RemoveRange(await db.UserPages.Where(x => x.UserId == id).ToListAsync());
+            db.Users.Remove(user);
+            await db.SaveChangesAsync();
+            return Results.Ok();
+        });
+
+        api.MapPost("/providers/{id:int}/delete", async (int id, BotDb db) =>
+        {
+            var provider = await db.Providers.FirstOrDefaultAsync(x => x.Id == id);
+            if (provider is null) return Results.NotFound();
+            foreach (var page in await db.Pages.Where(p => p.ProviderId == id).ToListAsync()) page.ProviderId = null;
+            db.Providers.Remove(provider);
+            await db.SaveChangesAsync();
+            return Results.Ok();
+        }).Need(Perm.Ai);
+
+        api.MapPost("/providers", async (ProviderInput i, BotDb db) =>
         {
             var p = i.Id == 0 ? new Provider() : await db.Providers.FirstOrDefaultAsync(x => x.Id == i.Id);
             if (p is null) return Results.NotFound();
@@ -100,20 +144,36 @@ public static class AgentEndpoints
             if (i.Id == 0) db.Providers.Add(p);
             await db.SaveChangesAsync();
             return Results.Ok();
-        });
+        }).Need(Perm.Ai);
 
-        admin.MapPost("/pages", async (PageInput i, BotDb db) =>
+        api.MapPost("/pages", async (PageInput i, BotDb db, ClaimsPrincipal u) =>
         {
             var id = i.Id.Trim();
             if (id == "") return Results.BadRequest("اكتب الـ ID");
-            var p = await db.Pages.FirstOrDefaultAsync(x => x.Id == id);
-            if (p is null) db.Pages.Add(p = new BotPage { Id = id });
+            var p = await Mine(db, u).FirstOrDefaultAsync(x => x.Id == id);
+            if (i.IsNew || p is null)
+            {
+                if (await db.Pages.AnyAsync(x => x.Id == id)) return Results.BadRequest("الصفحة متسجلة قبل كده");
+                db.Pages.Add(p = new BotPage { Id = id });
+                if (!IsAdmin(u)) db.UserPages.Add(new UserPage { UserId = UserId(u), PageId = id });
+            }
             p.Name = i.Name; p.Prompt = i.Prompt; p.IsWhatsApp = i.IsWhatsApp; p.Active = i.Active;
-            p.OwnerId = i.OwnerId; p.ProviderId = i.ProviderId;
+            p.ProviderId = i.ProviderId;
             if (!string.IsNullOrWhiteSpace(i.Token)) p.Token = i.Token.Trim();
             await db.SaveChangesAsync();
             return Results.Ok();
-        });
+        }).Need(Perm.Pages);
+
+        api.MapPost("/pages/{id}/delete", async (string id, BotDb db, ClaimsPrincipal u) =>
+        {
+            var page = await Mine(db, u).FirstOrDefaultAsync(p => p.Id == id);
+            if (page is null) return Results.NotFound();
+            db.Conversations.RemoveRange(await db.Conversations.Where(c => c.AccountId == id).ToListAsync());
+            db.UserPages.RemoveRange(await db.UserPages.Where(x => x.PageId == id).ToListAsync());
+            db.Pages.Remove(page);
+            await db.SaveChangesAsync();
+            return Results.Ok();
+        }).Need(Perm.Pages);
 
         api.MapPost("/pages/{id}/prompt", async (string id, Text body, BotDb db, ClaimsPrincipal u) =>
         {
@@ -122,7 +182,7 @@ public static class AgentEndpoints
             page.Prompt = body.Value;
             await db.SaveChangesAsync();
             return Results.Ok();
-        });
+        }).Need(Perm.Prompts);
 
         api.MapPost("/pages/{id}/publish", async (string id, Post body, BotDb db, ClaimsPrincipal u, MetaService meta, CancellationToken ct) =>
         {
@@ -131,7 +191,7 @@ public static class AgentEndpoints
             if (string.IsNullOrWhiteSpace(body.Value)) return Results.BadRequest("المنشور فاضى");
             try { await meta.PublishAsync(page, body.Value, body.ScheduleAt, ct); return Results.Ok(); }
             catch (HttpRequestException ex) { return Results.Problem(ex.Message, statusCode: 502); }
-        });
+        }).Need(Perm.Publish);
 
         api.MapPost("/pages/{id}/generate", async (string id, Text body, BotDb db, ClaimsPrincipal u, AiService ai, CancellationToken ct) =>
         {
@@ -145,23 +205,23 @@ public static class AgentEndpoints
                     page.Prompt + "\nاكتب نص منشور فيسبوك فقط بدون مقدمات.", [], body.Value, ct) });
             }
             catch (HttpRequestException ex) { return Results.Problem(ex.Message, statusCode: 502); }
-        });
+        }).Need(Perm.Publish);
 
-        admin.MapPost("/providers/{id:int}/test", async (int id, BotDb db, AiService ai, CancellationToken ct) =>
+        api.MapPost("/providers/{id:int}/test", async (int id, BotDb db, AiService ai, CancellationToken ct) =>
         {
             var provider = await db.Providers.FirstOrDefaultAsync(p => p.Id == id, ct);
             if (provider is null) return Results.NotFound();
             try { return Results.Ok(new { Text = await ai.ReplyAsync(provider, "رد باختصار.", [], "قول أهلاً", ct) }); }
             catch (HttpRequestException ex) { return Results.Problem(ex.Message, statusCode: 502); }
-        });
+        }).Need(Perm.Ai);
 
-        admin.MapPost("/pages/{id}/subscribe", async (string id, BotDb db, MetaService meta, CancellationToken ct) =>
+        api.MapPost("/pages/{id}/subscribe", async (string id, BotDb db, ClaimsPrincipal u, MetaService meta, CancellationToken ct) =>
         {
-            var page = await db.Pages.FirstOrDefaultAsync(p => p.Id == id && !p.IsWhatsApp);
+            var page = await Mine(db, u).FirstOrDefaultAsync(p => p.Id == id && !p.IsWhatsApp);
             if (page is null) return Results.NotFound();
             try { await meta.SubscribeAsync(page, ct); return Results.Ok(); }
             catch (HttpRequestException ex) { return Results.Problem(ex.Message, statusCode: 502); }
-        });
+        }).Need(Perm.Pages);
 
         api.MapGet("/chats", async (BotDb db, ClaimsPrincipal u) =>
         {
@@ -174,14 +234,14 @@ public static class AgentEndpoints
                 c.Id, c.TargetId, c.NeedsHuman, Channel = c.Source.ToString(),
                 Page = pages.First(p => p.Id == c.AccountId).Name
             });
-        });
+        }).Need(Perm.Chats);
 
         api.MapGet("/chats/{id:int}", async (int id, BotDb db, ClaimsPrincipal u) =>
         {
             if ((await Chat(db, u, id)).chat is null) return Results.NotFound();
             var list = await db.Messages.Where(m => m.ConversationId == id).OrderByDescending(m => m.Id).Take(100).ToListAsync();
             return Results.Ok(list.OrderBy(m => m.Id).Select(m => new { Sender = m.Sender.ToString(), m.Text }));
-        });
+        }).Need(Perm.Chats);
 
         api.MapPost("/chats/{id:int}/reply", async (int id, Text body, BotDb db, ClaimsPrincipal u, MetaService meta, CancellationToken ct) =>
         {
@@ -196,7 +256,7 @@ public static class AgentEndpoints
             chat.UpdatedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
             return Results.Ok();
-        });
+        }).Need(Perm.Chats);
 
         api.MapPost("/chats/{id:int}/bot", async (int id, BotDb db, ClaimsPrincipal u) =>
         {
@@ -205,6 +265,6 @@ public static class AgentEndpoints
             chat.NeedsHuman = false;
             await db.SaveChangesAsync();
             return Results.Ok();
-        });
+        }).Need(Perm.Chats);
     }
 }

@@ -25,7 +25,8 @@ public static class Setup
             {
                 var db = c.HttpContext.RequestServices.GetRequiredService<BotDb>();
                 var id = int.Parse(c.Principal!.FindFirstValue(ClaimTypes.NameIdentifier)!);
-                if (!await db.Users.AnyAsync(u => u.Id == id && u.Active)) c.RejectPrincipal();
+                var admin = c.Principal!.IsInRole("admin");
+                if (!await db.Users.AnyAsync(u => u.Id == id && u.Active && u.IsAdmin == admin)) c.RejectPrincipal();
             };
         });
         builder.Services.AddAuthorization();
@@ -70,6 +71,17 @@ public static class Setup
 
         await db.Database.ExecuteSqlRawAsync(
             "IF COL_LENGTH('Providers', 'Type') IS NULL ALTER TABLE Providers ADD [Type] int NOT NULL DEFAULT 0;");
+
+        // الصلاحيات: عمود جديد للمستخدمين، وجدول يربط المستخدم بأكتر من صفحة
+        await db.Database.ExecuteSqlRawAsync(
+            "IF COL_LENGTH('Users', 'Permissions') IS NULL ALTER TABLE Users ADD Permissions int NOT NULL DEFAULT 7;");
+        await db.Database.ExecuteSqlRawAsync("""
+            IF OBJECT_ID(N'UserPages') IS NULL
+            BEGIN
+              CREATE TABLE UserPages (UserId int NOT NULL, PageId nvarchar(100) NOT NULL, PRIMARY KEY (UserId, PageId));
+              INSERT INTO UserPages (UserId, PageId) SELECT OwnerId, Id FROM Pages WHERE OwnerId IS NOT NULL;
+            END
+            """);
 
         // أول أدمن: admin وكلمة السر = AdminKey
         if (!await db.Users.AnyAsync() && o.AdminKey.Length >= 8)
